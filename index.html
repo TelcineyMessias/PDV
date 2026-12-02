@@ -246,6 +246,7 @@ body.training #tTotal{color:var(--warn)}
         <div class="line"><span>Itens</span><span id="tItems">0</span></div>
         <div class="line"><span>Subtotal</span><span id="tSub">R$ 0,00</span></div>
         <div class="line"><span>Desconto</span><span id="tDisc">R$ 0,00</span></div>
+        <div class="line" id="tDocLine" style="cursor:pointer" title="Toque para informar ou alterar o CPF/CNPJ na nota"><span>🧾 CPF na nota</span><span id="tDoc">—</span></div>
         <div class="big"><span>TOTAL</span><span id="tTotal">R$ 0,00</span></div>
       </div>
     </div>
@@ -398,7 +399,7 @@ function migrate(){
   db.priceBatches ||= []; db.nextBatch ||= 1;
   db.units ||= DEFAULT_UNITS.map(u=>({...u})); db.categories ||= [...DEFAULT_CATEGORIES];
   db.suppliers ||= []; db.purchases ||= []; db.nextPurchase ||= 1; db.lots ||= []; db.nextLot ||= 1;
-  db.suspended ||= []; db.nextSusp ||= 1; db.settings.maxDiscountPct ??= 10;
+  db.suspended ||= []; db.nextSusp ||= 1; db.settings.maxDiscountPct ??= 10; db.settings.askDoc ??= true;
   db.activities ||= []; if(db.classroom===undefined) db.classroom=null;
   db.audit ||= []; db.nextAudit ||= 1; db.authFails ||= {count:0,lockedUntil:0};
   db.users.forEach((u,i)=>{ if(!u.code) u.code=String(i+1).padStart(3,"0"); });
@@ -479,6 +480,7 @@ function handleBarcode(raw){
 function addItem(p,qty,total=null){
   if(!requireCashOpen()) return;
   if(p.inactive){ beep(false); toast(`"${p.name}" está INATIVO e não pode ser vendido`,"err"); return; }
+  if(!cart.items.length&&!cart.docAsked&&db.settings.askDoc!==false) return askCustomerDoc(()=>addItem(p,qty,total));
   const lineTotal= total!=null? total : round2(p.price*qty);
   const push=()=>{
     if(!cart.items.length) cart.startedAt=new Date().toISOString();
@@ -523,6 +525,7 @@ function renderPdv(){
   $("#tSub").textContent=brl(cartSubtotal());
   $("#tDisc").textContent="- "+brl(cart.discount);
   $("#tTotal").textContent=brl(cartTotal());
+  $("#tDoc").textContent=cart.customerDoc?fmtDoc(cart.customerDoc):(cart.docAsked?"sem CPF":"—");
   const q=$("#qtyBadge"); q.textContent=fmtQty(nextQty, Number.isInteger(nextQty)?"UN":"KG")+" x"; q.classList.toggle("on",nextQty!==1);
   const st=$("#status"); const busy=activeItems().length>0;
   const susp=db.cash?(db.suspended||[]).filter(x=>x.cashId===db.cash.id).length:0;
@@ -649,7 +652,7 @@ function showHelp(){
         <p><b>Caixa (F11 no PDV):</b> abertura com fundo de troco, sangria, suprimento, leitura parcial e fechamento com conferência do dinheiro.</p>
         <p><b>📊 Relatórios gerenciais</b> (F9 no Estoque, ou botão no relatório do dia): escolha o período e veja resumo com gráficos por dia, forma de pagamento e horário; vendas e margem por categoria; curva ABC; produtos parados; desempenho por operador. Tudo exporta em CSV.</p>
         <p><b>Estoque e compras:</b> F4 lança uma nota fiscal inteira (fornecedor, vários itens, lote e validade); F8 imprime etiquetas de gôndola com código de barras; F10 mostra a sugestão de compra (estoque mínimo + vendas dos últimos 30 dias); F11 mostra os lotes vencidos e a vencer. Botões 🚚 Fornecedores e 🗂️ Categorias e unidades ficam na barra do estoque.</p>
-        <p><b>Frente de caixa:</b> clique num item da lista para alterar a quantidade (reduzir exige supervisor); <b>F8</b> coloca a venda em espera e, com o caixa livre, retoma; no pagamento (F10) um valor menor que o total vira pagamento parcial (ex.: parte em dinheiro, parte no cartão) e é possível informar CPF/CNPJ na nota; devoluções parciais ficam no relatório (F9) › Devolver; o botão 📷 lê o código pela câmera.</p>
+        <p><b>Frente de caixa:</b> clique num item da lista para alterar a quantidade (reduzir exige supervisor); <b>F8</b> coloca a venda em espera e, com o caixa livre, retoma; ao passar o primeiro produto o sistema pergunta se o cliente deseja CPF/CNPJ na nota (Enter = sem CPF; para alterar, toque em "CPF na nota" no painel); no pagamento (F10) use <b>➕ Adicionar forma</b> (ou a tecla +) para o pagamento combinado (ex.: parte em dinheiro, parte no cartão); devoluções parciais ficam no relatório (F9) › Devolver; o botão 📷 lê o código pela câmera.</p>
         <p><b>Multiplicar:</b> digite <code>3*código</code> ou use F3 antes de bipar.</p>
         <p><b>Etiqueta de balança:</b> códigos EAN-13 que começam com <b>2</b> no formato <code>2 CCCCC X VVVVV D</code> são lidos automaticamente: CCCCC = código do produto (cadastre o produto em KG com esse código, ex.: 00123) e VVVVV = valor total em centavos.</p>
       </div>
@@ -1191,63 +1194,97 @@ function docValid(v){
   return false;
 }
 const fmtDoc = v => { const d=String(v).replace(/\D/g,""); return d.length===11?d.replace(/(\d{3})(\d{3})(\d{3})(\d{2})/,"$1.$2.$3-$4"):d.replace(/(\d{2})(\d{3})(\d{3})(\d{4})(\d{2})/,"$1.$2.$3/$4-$5"); };
+/* ===== CPF/CNPJ na nota: perguntado ao cliente ANTES de começar a passar os produtos ===== */
+function askCustomerDoc(cb,editing=false){
+  openModal(`
+    <header><h3>🧾 CPF/CNPJ na nota?</h3></header>
+    <div class="body">
+      <p style="font-size:18px;margin:0">Pergunte ao cliente: <b>"Deseja CPF na nota?"</b></p>
+      <div class="field"><label>CPF ou CNPJ do cliente (deixe vazio se não quiser)</label>
+        <input id="cdDoc" autofocus inputmode="numeric" autocomplete="off" placeholder="Somente números" value="${cart.customerDoc?fmtDoc(cart.customerDoc):""}" style="font-size:22px"></div>
+      <div class="muted">Enter com o campo vazio = <b>sem CPF</b>. Para alterar depois, toque em "CPF na nota" no painel da venda.</div>
+    </div>
+    <div class="foot"><button class="btn" id="cdNo">Sem CPF (Enter)</button><button class="btn primary" id="cdYes">Incluir CPF/CNPJ</button></div>`,
+    m=>{
+      const inp=m.querySelector("#cdDoc");
+      const done=doc=>{ cart.docAsked=true; cart.customerDoc=doc; closeModal(); renderPdv(); if(cb) cb(); };
+      const ok=()=>{ const v=inp.value.trim();
+        if(!v){ done(null); return; }
+        if(!docValid(v)){ beep(false); toast("CPF/CNPJ inválido — confira os números ou deixe vazio para seguir sem CPF","err"); inp.select(); return; }
+        toast("CPF/CNPJ "+fmtDoc(v)+" incluído na nota","ok"); done(v.replace(/\D/g,"")); };
+      m.querySelector("#cdNo").onclick=()=>done(null);
+      m.querySelector("#cdYes").onclick=ok;
+      inp.addEventListener("keydown",e=>{ if(e.key==="Enter"){ e.preventDefault(); ok(); } });
+    });
+}
+/* F10 — pagamento (aceita pagamento combinado: várias formas na mesma venda) */
 function openPayment(){
   if(view!=="pdv") toggleStock();
   if(!activeItems().length){ toast("Nenhum item lançado","warn"); return; }
   const total=cartTotal(); let method="Dinheiro"; const pays=[];
   const paid=()=>round2(pays.reduce((a,p)=>a+p.value,0)), remaining=()=>round2(total-paid());
   openModal(`
-    <header><h3>Finalizar venda</h3></header>
+    <header><h3>Finalizar venda — pagamento</h3></header>
     <div class="body">
       <div class="paybig"><span class="muted">Total a pagar</span><b>${brl(total)}</b></div>
-      <div id="pList"></div>
+      <div class="muted">🧾 CPF/CNPJ na nota: <b>${cart.customerDoc?fmtDoc(cart.customerDoc):"não informado"}</b></div>
+      <div class="pricebox" style="gap:6px">
+        <div class="title">Pagamentos desta venda</div>
+        <div id="pList"></div>
+      </div>
       <div class="methods">${METHODS.map((x,i)=>`<button data-m="${x}"><kbd>${i+1}</kbd>${x}</button>`).join("")}</div>
-      <div class="field"><label id="pLbl">Valor recebido (R$)</label><input id="pRec" autofocus inputmode="decimal" autocomplete="off"></div>
+      <div class="field"><label id="pLbl">Valor</label>
+        <div style="display:flex;gap:8px"><input id="pRec" autofocus inputmode="decimal" autocomplete="off" style="flex:1;min-width:0;font-size:20px">
+          <button class="btn" id="pAdd" title="Pagamento combinado: lança esta parte e escolhe outra forma para o restante">➕ Adicionar forma (+)</button></div></div>
       <div class="change" id="pChange"></div>
-      <div class="field"><label>CPF/CNPJ na nota (opcional)</label><input id="pDoc" inputmode="numeric" autocomplete="off" placeholder="Somente se o cliente pedir"></div>
-      <div class="muted">← → trocam a forma · Valor menor que o restante = pagamento parcial (ex.: parte em dinheiro, parte no cartão) · Enter confirma</div>
+      <div class="muted"><b>Pagamento combinado:</b> escolha a forma, digite o valor dessa parte e toque em <b>➕ Adicionar forma</b> (ou tecla <b>+</b>). Repita até completar. Ex.: R$ 50 no dinheiro + o restante no cartão.<br>← → trocam a forma · Enter confirma</div>
       <label class="muted"><input type="checkbox" id="pPrint" style="width:auto" ${db.settings.printReceipt?"checked":""}> Imprimir cupom</label>
     </div>
-    <div class="foot"><button class="btn" data-close>Voltar (Esc)</button><button class="btn primary" id="pOk">Confirmar (F10 / Enter)</button></div>`,
+    <div class="foot"><button class="btn" data-close>Voltar (Esc)</button><button class="btn primary" id="pOk">Finalizar venda (F10 / Enter)</button></div>`,
     m=>{
       const rec=m.querySelector("#pRec");
       const upd=()=>{
         const rem=remaining();
         m.querySelectorAll("[data-m]").forEach(b=>b.classList.toggle("sel",b.dataset.m===method));
-        m.querySelector("#pList").innerHTML=pays.length?`<table><tbody>${pays.map((p,i)=>`<tr><td>${p.method}</td><td class="num">${brl(p.value)}</td><td style="width:40px"><button class="btn sm" data-rm="${i}" title="Remover">✕</button></td></tr>`).join("")}
-          <tr><td><b>Falta pagar</b></td><td class="num"><b>${brl(rem)}</b></td><td></td></tr></tbody></table>`:"";
-        m.querySelector("#pLbl").textContent=method==="Dinheiro"?`Valor recebido em dinheiro (R$) — falta ${brl(rem)}`:`Valor no ${method} (R$) — vazio = ${brl(rem)}`;
+        m.querySelector("#pList").innerHTML=`<table><tbody>${pays.map((p,i)=>`<tr><td>${i+1}. ${p.method}</td><td class="num">${brl(p.value)}</td><td style="width:40px"><button class="btn sm" data-rm="${i}" title="Remover">✕</button></td></tr>`).join("")
+          ||`<tr><td colspan="3" class="muted">Nenhuma forma lançada ainda. Para pagar tudo de uma vez, escolha a forma e tecle Enter.</td></tr>`}
+          <tr><td><b>${pays.length?"Falta pagar":"Total"}</b></td><td class="num"><b style="color:${pays.length?"var(--warn)":"inherit"}">${brl(rem)}</b></td><td></td></tr></tbody></table>`;
+        m.querySelector("#pLbl").textContent=method==="Dinheiro"?`Valor recebido em DINHEIRO (R$) — vazio = ${brl(rem)}`:`Valor no ${method.toUpperCase()} (R$) — vazio = ${brl(rem)}`;
         rec.placeholder=String(rem.toFixed(2)).replace(".",",");
         const v=rec.value.trim()?parseNum(rec.value):rem;
-        m.querySelector("#pChange").textContent= v<rem-0.001&&v>0 ? `Pagamento parcial: depois falta ${brl(rem-v)}` : method==="Dinheiro"&&v>rem+0.001 ? "Troco: "+brl(v-rem) : "";
+        m.querySelector("#pChange").textContent= v<rem-0.001&&v>0 ? `Esta parte: ${brl(v)} no ${method} — depois falta ${brl(rem-v)}` : method==="Dinheiro"&&v>rem+0.001 ? "Troco: "+brl(v-rem) : "";
+        m.querySelector("#pOk").textContent=pays.length?`Finalizar — restante ${brl(rem)} no ${method} (F10)`:"Finalizar venda (F10 / Enter)";
         rec.focus();
       };
       m.querySelectorAll("[data-m]").forEach(b=>b.onclick=()=>{method=b.dataset.m;upd();});
       m.querySelector("#pList").addEventListener("click",e=>{ const i=e.target.dataset.rm; if(i!=null){ pays.splice(+i,1); upd(); } });
       rec.oninput=upd;
-      rec.onkeydown=e=>{ if(e.key==="Enter"){ e.preventDefault(); confirm_(); } };
-      m.querySelector("#pDoc").onkeydown=e=>{ if(e.key==="Enter"){ e.preventDefault(); confirm_(); } };
+      const addPart=()=>{
+        const rem=remaining(), v=parseNum(rec.value);
+        if(!rec.value.trim()||!(v>0)){ toast("Digite o valor desta parte do pagamento (ex.: 50)","warn"); rec.focus(); return; }
+        if(v>=rem-0.001){ confirm_(); return; }   // valor cobre o restante: finaliza
+        if(pays.length>=3){ toast("Máximo de 4 formas de pagamento por venda: finalize com o restante","err"); return; }
+        pays.push({method,value:round2(v),...(method==="Dinheiro"?{tendered:round2(v)}:{})});
+        toast(`${method}: ${brl(v)} lançado. Falta ${brl(remaining())} — escolha a próxima forma`,"info");
+        rec.value=""; method=method==="Dinheiro"?"Débito":"Dinheiro"; upd();
+      };
+      m.querySelector("#pAdd").onclick=addPart;
+      rec.onkeydown=e=>{ if(e.key==="Enter"){ e.preventDefault(); confirm_(); } else if(e.key==="+"){ e.preventDefault(); addPart(); } };
       const confirm_=()=>{
         const rem=remaining(), v=rec.value.trim()?parseNum(rec.value):rem;
         if(!(v>=0)||(v===0&&rem>0)){ toast("Informe um valor válido","err"); rec.focus(); return; }
         if(method!=="Dinheiro"&&v>rem+0.001){ toast(`No ${method} o valor não pode passar do restante (${brl(rem)})`,"err"); rec.select(); return; }
-        if(v<rem-0.001){
-          if(pays.length>=4){ toast("Máximo de 4 formas de pagamento por venda","err"); return; }
-          pays.push({method,value:round2(v),...(method==="Dinheiro"?{tendered:round2(v)}:{})}); rec.value=""; method=method==="Dinheiro"?"Débito":"Dinheiro"; upd();
-          toast(`Parcial de ${brl(v)} registrado. Falta ${brl(remaining())}`,"info"); return;
-        }
-        const doc=m.querySelector("#pDoc").value.trim();
-        if(doc&&!docValid(doc)){ toast("CPF/CNPJ inválido — confira os números ou deixe em branco","err"); m.querySelector("#pDoc").focus(); return; }
+        if(v<rem-0.001){ addPart(); return; }    // valor menor que o restante = parte do pagamento combinado
         const final={method,value:rem}; if(method==="Dinheiro") final.tendered=round2(v);
         const all=[...pays,final].filter(p=>p.value>0||pays.length===0);
         db.settings.printReceipt=m.querySelector("#pPrint").checked;
-        finishSale(all,round2(method==="Dinheiro"?v-rem:0),doc?doc.replace(/\D/g,""):null,db.settings.printReceipt);
+        finishSale(all,round2(method==="Dinheiro"?v-rem:0),cart.customerDoc||null,db.settings.printReceipt);
       };
       m.querySelector("#pOk").onclick=confirm_;
       modalOnKey=e=>{
         if(e.key==="F10"){ confirm_(); return true; }
         if(e.key==="ArrowRight"||e.key==="ArrowLeft"){ const i=METHODS.indexOf(method)+(e.key==="ArrowRight"?1:-1); method=METHODS[(i+METHODS.length)%METHODS.length]; setTimeout(upd); return true; }
-        if(/^[1-4]$/.test(e.key) && document.activeElement!==rec && document.activeElement!==m.querySelector("#pDoc")){ method=METHODS[+e.key-1]; setTimeout(upd); return true; }
+        if(/^[1-4]$/.test(e.key) && document.activeElement!==rec){ method=METHODS[+e.key-1]; setTimeout(upd); return true; }
         return false;
       };
       upd();
@@ -1316,6 +1353,7 @@ function openSettings(){
       <div class="grid2">
         <div class="field"><label>Bloquear a tela após inatividade (minutos, 0 = nunca)</label><input id="sIdle" value="${s.idleMinutes}" inputmode="numeric"></div>
         <div class="field"><label>Desconto máximo que o supervisor pode autorizar (%) — acima disso, só o administrador</label><input id="sMaxDisc" value="${String(s.maxDiscountPct).replace(".",",")}" inputmode="decimal"></div>
+        <div class="field"><label>CPF na nota</label><select id="sAskDoc"><option value="1">Perguntar ao cliente no início de cada venda</option><option value="0">Não perguntar (informar tocando em "CPF na nota")</option></select></div>
         <div class="field"><label>Venda sem estoque suficiente</label><select id="sBlock"><option value="1">Bloquear (exige senha do supervisor)</option><option value="0">Permitir com aviso</option></select></div>
       </div>
       <div class="pricebox">
@@ -1340,14 +1378,14 @@ function openSettings(){
     <div class="foot"><button class="btn" data-close>Fechar (Esc)</button><button class="btn primary" id="sSave">Salvar</button></div>`,
     m=>{
       const g=id=>m.querySelector(id);
-      g("#sBlock").value=s.blockNoStock?"1":"0";
+      g("#sBlock").value=s.blockNoStock?"1":"0"; g("#sAskDoc").value=s.askDoc!==false?"1":"0";
       (async()=>{ const size=new Blob([JSON.stringify(db)]).size; let q="";
         try{ const est=await navigator.storage?.estimate?.(); if(est?.quota) q=` de ${(est.quota/1048576).toFixed(0)} MB disponíveis`; }catch(e){}
         g("#sStorage").innerHTML=`Dados: <b>${(size/1048576).toFixed(2)} MB</b>${q} · ${db.sales.length} vendas · ${db.audit.length} registros de auditoria · armazenamento: <b>${idb?"IndexedDB":"localStorage (limite ~5 MB)"}</b>. Faça backup regularmente.`; })();
       g("#sSave").onclick=()=>{
         const before=JSON.stringify(s);
         s.storeName=g("#sStore").value.trim()||s.storeName; s.cnpj=g("#sCnpj").value.trim(); const lim=parseNum(g("#sLimit").value); s.cashLimit=lim>=0?lim:0;
-        s.autoBackup=g("#sAutoBk").checked;
+        s.autoBackup=g("#sAutoBk").checked; s.askDoc=g("#sAskDoc").value==="1";
         const md=parseNum(g("#sMaxDisc").value); s.maxDiscountPct=md>=0&&md<=100?md:10;
         const idle=parseInt(g("#sIdle").value,10); s.idleMinutes=idle>=0?idle:5; s.blockNoStock=g("#sBlock").value==="1";
         const tr=g("#sTrain").checked;
@@ -2649,6 +2687,7 @@ function changeItemQty(n){
   },{type:"num",hint:"Aumentar é livre. Reduzir a quantidade equivale a cancelar parte do item e exige supervisor."});
 }
 $("#cartBody").addEventListener("click",e=>{ const tr=e.target.closest("tr[data-n]"); if(tr&&currentUser&&!modalOpen()) changeItemQty(+tr.dataset.n); });
+$("#tDocLine").onclick=()=>{ if(currentUser&&view==="pdv"&&!modalOpen()){ if(!activeItems().length&&!cart.docAsked){ askCustomerDoc(()=>refocus()); return; } askCustomerDoc(()=>refocus(),true); } };
 $("#btnCam").onclick=()=>{ if(currentUser) openCamera(); };
 
 /* ===================== Devolução parcial ===================== */
